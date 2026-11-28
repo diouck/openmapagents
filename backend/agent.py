@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 
 import duckdb
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from litellm import completion
@@ -1188,6 +1188,100 @@ def convert_features(req: ConvertRequest):
         return FileResponse(str(out_path), filename=f"{safe_name}.{ext}", media_type="application/octet-stream")
     except Exception as e:
         raise HTTPException(500, f"Conversion {req.format}: {e}")
+
+
+def _crs_ident(crs: dict | None) -> str | None:
+    """Identifiant CRS utilisable par ST_Transform (EPSG:xxxx sinon PROJ4/WKT)."""
+    if not crs:
+        return None
+    if crs.get("auth_name") and crs.get("auth_code"):
+        return f"{crs['auth_name']}:{crs['auth_code']}"
+    return crs.get("proj4") or crs.get("wkt") or None
+
+
+def _is_wgs84(ident: str | None) -> bool:
+    return (ident or "").upper() in ("EPSG:4326", "OGC:CRS84", "+PROJ=LONGLAT +DATUM=WGS84 +NO_DEFS")
+
+
+def read_vector_as_wgs84(path: str, max_features: int = 200_000) -> list[dict]:
+    """Lit toutes les couches géométriques d'un fichier vecteur (GPKG, FGB…) via
+    DuckDB spatial (GDAL) et reprojette chacune en EPSG:4326 selon son CRS déclaré."""
+    import math
+    con = duckdb.connect()
+    con.execute("LOAD spatial;")
+    p = path.replace("'", "''")
+    meta = con.execute(f"SELECT layers FROM ST_Read_Meta('{p}')").fetchone()
+    layers_meta = (meta[0] if meta else None) or []
+    out = []
+    for lm in layers_meta:
+        gfields = lm.get("geometry_fields") or []
+        if not gfields:
+            continue  # table attributaire sans géométrie
+        lname = lm["name"]
+        src = _crs_ident(gfields[0].get("crs"))
+        rel = f"ST_Read('{p}', layer := '{lname.replace(chr(39), chr(39) * 2)}')"
+        cols = con.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()
+        gcol = next((c[0] for c in cols if str(c[1]).upper().startswith("GEOMETRY")), None)
+        if not gcol:
+            continue
+        others = [c[0] for c in cols if c[0] != gcol]
+        g = f'"{gcol}"'
+        if src and not _is_wgs84(src):
+            src_sql = src.replace("'", "''")
+            g = f"ST_Transform({g}, '{src_sql}', 'EPSG:4326', always_xy := true)"
+        sel = ", ".join([f"ST_AsGeoJSON({g}) AS __g"] + [f'"{c}"' for c in others])
+        rows = con.execute(f"SELECT {sel} FROM {rel} LIMIT {int(max_features)}").fetchall()
+        feats = []
+        for r in rows:
+            if r[0] is None:
+                continue
+            props = {}
+            for k, v in zip(others, r[1:]):
+                if isinstance(v, float) and not math.isfinite(v):
+                    v = None
+                elif v is not None and not isinstance(v, (str, int, float, bool)):
+                    v = str(v)
+                props[k] = v
+            feats.append({"type": "Feature", "geometry": json.loads(r[0]), "properties": props})
+        out.append({
+            "name": lname,
+            "source_crs": src or "inconnu (supposé EPSG:4326)",
+            "reprojected": bool(src and not _is_wgs84(src)),
+            "feature_count": len(feats),
+            "truncated": (lm.get("feature_count") or 0) > max_features,
+            "geojson": {"type": "FeatureCollection", "features": feats},
+        })
+    con.close()
+    return out
+
+
+@app.post("/import/vector")
+async def import_vector(file: UploadFile = File(...)):
+    """Import d'un GeoPackage (ou FlatGeobuf) : chaque couche géométrique est
+    reprojetée automatiquement en EPSG:4326 et renvoyée en GeoJSON."""
+    import tempfile
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in (".gpkg", ".fgb"):
+        raise HTTPException(400, "Format attendu : .gpkg ou .fgb")
+    tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
+    try:
+        while chunk := await file.read(4 << 20):
+            tmp.write(chunk)
+        tmp.close()
+        layers = read_vector_as_wgs84(tmp.name)
+        if not layers:
+            raise HTTPException(400, "Aucune couche géométrique trouvée dans le fichier")
+        return {"layers": layers}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"Import {ext}: {e}")
+    finally:
+        for sfx in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp.name + sfx)
+            except OSError:
+                pass
 
 
 

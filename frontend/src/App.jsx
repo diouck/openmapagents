@@ -2127,6 +2127,25 @@ export default function App() {
       } catch (e) { alert("Import GeoTIFF : " + (e.message || e)); }
       return;
     }
+    // ── GeoPackage / FlatGeobuf → lecture serveur + reprojection auto en EPSG:4326 ──
+    if (ext === "gpkg" || ext === "fgb") {
+      try {
+        const fd = new FormData(); fd.append("file", file);
+        const r = await fetch(`${API}/import/vector`, { method: "POST", body: fd });
+        if (!r.ok) { let m = `Erreur ${r.status}`; try { m = (await r.json()).detail || m; } catch (_) {} throw new Error(m); }
+        const { layers: ls = [] } = await r.json();
+        const base = file.name.replace(/\.[^.]+$/, "");
+        let n = 0;
+        for (const l of ls) {
+          if (!l.geojson?.features?.length) continue;
+          addLayer(l.geojson, ls.length > 1 ? `${base} — ${l.name}` : base, "import"); n++;
+          if (l.reprojected) console.info(`[import] ${l.name} : ${l.source_crs} → EPSG:4326`);
+          if (l.truncated) alert(`Couche « ${l.name} » tronquée à ${l.feature_count} entités.`);
+        }
+        if (!n) alert("Aucune entité trouvée dans le fichier.");
+      } catch (e) { alert(`Import ${ext.toUpperCase()} : ` + (e.message || e)); }
+      return;
+    }
     // ── Vecteurs (GeoJSON, Shapefile, CSV…) ──
     try { const gj = await importFile(file); if (gj?.features?.length) addLayer(gj, file.name.replace(/\.[^.]+$/,""), "import"); else alert("Fichier vide ou format non reconnu."); }
     catch (e) { alert("Erreur import: " + e.message); }
@@ -2879,7 +2898,7 @@ export default function App() {
         ::-webkit-scrollbar-thumb:hover{background:${C.mut}}
       `}</style>
 
-      <input ref={fileRef} type="file" accept=".geojson,.json,.csv,.tsv,.gpx,.kml,.zip,.shp,.tif,.tiff" style={{display:"none"}}
+      <input ref={fileRef} type="file" accept=".geojson,.json,.csv,.tsv,.gpx,.kml,.zip,.shp,.gpkg,.fgb,.tif,.tiff" style={{display:"none"}}
         onChange={e=>{if(e.target.files?.[0])doImport(e.target.files[0]);e.target.value="";}} />
 
       {dragOver && (
