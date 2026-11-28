@@ -825,6 +825,7 @@ export default function App() {
 
   // ── Indicateur de % de chargement/rendu des couches (vecteur + raster) ──
   const [loadPct, setLoadPct] = useState(null);
+  const [importJob, setImportJob] = useState(null); // {pct|null, label} — import de fichier en cours
   const loadRef = useRef({ timer: null, val: 0 });
   const startLoad = useCallback(() => {
     loadRef.current.active = true;
@@ -2108,47 +2109,90 @@ export default function App() {
   };
   const zoomFeat = useCallback((ln, lt) => { mapRef.current?.getMap?.()?.flyTo({center:[ln,lt],zoom:17,duration:800}); }, []);
 
+  // POST multipart avec progression d'envoi (fetch n'expose pas l'upload progress)
+  const postWithProgress = (url, fd, onUp) => new Promise((res, rej) => {
+    const x = new XMLHttpRequest(); x.open("POST", url); x.responseType = "json";
+    x.upload.onprogress = e => { if (e.lengthComputable) onUp(e.loaded / e.total); };
+    x.upload.onload = () => onUp(1);
+    x.onload = () => (x.status >= 200 && x.status < 300) ? res(x.response)
+      : rej(new Error(x.response?.detail || `Erreur ${x.status}`));
+    x.onerror = () => rej(new Error("Connexion au serveur impossible"));
+    x.send(fd);
+  });
+
   const doImport = useCallback(async (file) => {
     const ext = (file.name.split(".").pop() || "").toLowerCase();
+    const base = file.name.replace(/\.[^.]+$/, "");
+    const mb = file.size / 1048576;
+    const sizeTxt = mb >= 1 ? `${mb.toFixed(1)} Mo` : `${Math.max(1, Math.round(file.size / 1024))} Ko`;
+    // ── Bannière de chargement : phase + temps écoulé (+ % pendant l'envoi) ──
+    const t0 = Date.now();
+    let phase = "Lecture du fichier", prog = null;
+    const show = () => setImportJob({
+      pct: prog != null && prog < 1 ? Math.round(prog * 100) : null,
+      secs: Math.round((Date.now() - t0) / 1000),
+      label: `${phase}… — ${file.name} (${sizeTxt})`,
+    });
+    const setPhase = async (p) => { phase = p; prog = null; show(); await new Promise(r => setTimeout(r, 30)); };
+    const onUp = (p) => { prog = p; if (p >= 1) { phase = "Lecture et reprojection sur le serveur"; prog = null; } show(); };
+    show();
+    const tick = setInterval(show, 1000);
+    const done = (msg) => {
+      clearInterval(tick);
+      setImportJob(null);
+      if (msg) { setNotification({ msgType: "success", message: msg }); setTimeout(() => setNotification(null), 4000); }
+    };
+    const fail = (label, e) => { done(null); alert(`${label} : ${e.message || e}`); };
+    const secs = () => `${((Date.now() - t0) / 1000).toFixed(1)} s`;
+
     // ── GeoTIFF → reprojection serveur en 4326 + overlay image ──
     if (ext === "tif" || ext === "tiff") {
       try {
         const fd = new FormData(); fd.append("file", file);
-        const r = await fetch(`${API}/raster/import`, { method: "POST", body: fd });
-        if (!r.ok) { let m = `Erreur ${r.status}`; try { m = (await r.json()).detail || m; } catch (_) {} throw new Error(m); }
-        const d = await r.json();
+        phase = "Envoi"; prog = 0; show();
+        const d = await postWithProgress(`${API}/raster/import`, fd, onUp);
+        await setPhase("Affichage sur la carte");
         addImageLayer({
-          name: file.name.replace(/\.[^.]+$/, ""),
+          name: base,
           imageUrl: `data:image/png;base64,${d.png_b64}`,
           coordinates: d.image_coordinates, bbox: d.bbox, opacity: 0.9,
           rasterToken: d.raster_token, bands: d.bands, bandRanges: d.band_ranges,
           vmin: d.vmin, vmax: d.vmax, dataMin: d.data_min, dataMax: d.data_max,
         });
-      } catch (e) { alert("Import GeoTIFF : " + (e.message || e)); }
+        done(`${base} importé en ${secs()}`);
+      } catch (e) { fail("Import GeoTIFF", e); }
       return;
     }
     // ── GeoPackage / FlatGeobuf → lecture serveur + reprojection auto en EPSG:4326 ──
     if (ext === "gpkg" || ext === "fgb") {
       try {
         const fd = new FormData(); fd.append("file", file);
-        const r = await fetch(`${API}/import/vector`, { method: "POST", body: fd });
-        if (!r.ok) { let m = `Erreur ${r.status}`; try { m = (await r.json()).detail || m; } catch (_) {} throw new Error(m); }
-        const { layers: ls = [] } = await r.json();
-        const base = file.name.replace(/\.[^.]+$/, "");
-        let n = 0;
+        phase = "Envoi"; prog = 0; show();
+        const { layers: ls = [] } = await postWithProgress(`${API}/import/vector`, fd, onUp);
+        const total = ls.reduce((s, l) => s + (l.geojson?.features?.length || 0), 0);
+        await setPhase(`Affichage de ${total.toLocaleString("fr-FR")} entités`);
+        let n = 0; const warn = [];
         for (const l of ls) {
           if (!l.geojson?.features?.length) continue;
           addLayer(l.geojson, ls.length > 1 ? `${base} — ${l.name}` : base, "import"); n++;
           if (l.reprojected) console.info(`[import] ${l.name} : ${l.source_crs} → EPSG:4326`);
-          if (l.truncated) alert(`Couche « ${l.name} » tronquée à ${l.feature_count} entités.`);
+          if (l.truncated) warn.push(`Couche « ${l.name} » tronquée à ${l.feature_count} entités.`);
         }
-        if (!n) alert("Aucune entité trouvée dans le fichier.");
-      } catch (e) { alert(`Import ${ext.toUpperCase()} : ` + (e.message || e)); }
+        if (!n) { done(null); alert("Aucune entité trouvée dans le fichier."); return; }
+        done(`${n} couche${n > 1 ? "s" : ""} · ${total.toLocaleString("fr-FR")} entités importées en ${secs()}`);
+        if (warn.length) alert(warn.join("\n"));
+      } catch (e) { fail(`Import ${ext.toUpperCase()}`, e); }
       return;
     }
-    // ── Vecteurs (GeoJSON, Shapefile, CSV…) ──
-    try { const gj = await importFile(file); if (gj?.features?.length) addLayer(gj, file.name.replace(/\.[^.]+$/,""), "import"); else alert("Fichier vide ou format non reconnu."); }
-    catch (e) { alert("Erreur import: " + e.message); }
+    // ── Vecteurs (GeoJSON, Shapefile, CSV…) — lecture côté navigateur ──
+    try {
+      await setPhase("Lecture du fichier");
+      const gj = await importFile(file);
+      if (!gj?.features?.length) { done(null); alert("Fichier vide ou format non reconnu."); return; }
+      await setPhase(`Affichage de ${gj.features.length.toLocaleString("fr-FR")} entités`);
+      addLayer(gj, base, "import");
+      done(`${gj.features.length.toLocaleString("fr-FR")} entités importées en ${secs()}`);
+    } catch (e) { fail("Erreur import", e); }
   }, [addLayer, addImageLayer]);
 
   const shareLink = useCallback(() => {
@@ -2889,6 +2933,7 @@ export default function App() {
       <style>{`
         html,body,#root{margin:0;padding:0;width:100%;height:100%;overflow:hidden}
         @keyframes spin{to{transform:rotate(360deg)}}
+        @keyframes omaIndet{0%{transform:translateX(-100%)}100%{transform:translateX(340%)}}
         @keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}
         .rh:hover{background:${C.acc}50 !important}
         .rib:hover{background:${C.hover} !important}
@@ -3389,12 +3434,12 @@ export default function App() {
                 zIndex: 9999, maxWidth: 480, padding: "10px 16px", borderRadius: 8,
                 background: notification.msgType === "info" ? "#0d2137" : "#1a1a2e",
                 color: "#fff", fontSize: 13,
-                border: `1px solid ${notification.msgType === "info" ? "rgba(29,158,117,0.6)" : "rgba(255,200,0,0.4)"}`,
+                border: `1px solid ${["info", "success"].includes(notification.msgType) ? "rgba(29,158,117,0.6)" : "rgba(255,200,0,0.4)"}`,
                 boxShadow: "0 4px 20px rgba(0,0,0,0.4)",
                 display: "flex", alignItems: "center", gap: 10,
               }}>
                 <span style={{ fontSize: 18 }}>
-                  {notification.msgType === "info" ? "📅" : "⚠️"}
+                  {notification.msgType === "info" ? "📅" : notification.msgType === "success" ? "✅" : "⚠️"}
                 </span>
                 <span style={{ flex: 1 }}>{notification.message}</span>
                 <button onClick={() => setNotification(null)} style={{
@@ -3498,15 +3543,23 @@ export default function App() {
           {terrain3D && weather !== "none" && <PrecipLayer type={weather} />}
 
           {/* Indicateur de % de chargement/rendu des couches (vecteur + raster) */}
-          {loadPct != null && (<>
-            <div style={{ position:"absolute", top:0, left:0, right:0, height:3, zIndex:60, pointerEvents:"none" }}>
-              <div style={{ height:"100%", width:`${loadPct}%`, background:C.acc, transition:"width .18s ease", boxShadow:`0 0 8px ${C.acc}` }} />
-            </div>
-            <div style={{ position:"absolute", top:12, left:"50%", transform:"translateX(-50%)", zIndex:60, background:C.card, border:`0.5px solid ${C.bdr}`, borderRadius:999, padding:"4px 12px", fontSize:11.5, fontWeight:500, boxShadow:"0 2px 10px rgba(0,0,0,.25)", display:"flex", alignItems:"center", gap:8, pointerEvents:"none" }}>
-              <span style={{ fontFamily:M, color:C.acc, fontWeight:700 }}>{loadPct}%</span>
-              <span style={{ color:C.mut }}>rendu des couches…</span>
-            </div>
-          </>)}
+          {(importJob || loadPct != null) && (() => {
+            // Import en cours : % réel pendant l'envoi, puis temps écoulé (durée serveur inconnue)
+            const pct = importJob ? importJob.pct : loadPct;
+            const indet = importJob && pct == null;
+            return (<>
+              <div style={{ position:"absolute", top:0, left:0, right:0, height:3, zIndex:60, pointerEvents:"none", overflow:"hidden" }}>
+                {indet
+                  ? <div style={{ height:"100%", width:"30%", background:C.acc, boxShadow:`0 0 8px ${C.acc}`, animation:"omaIndet 1.2s ease-in-out infinite" }} />
+                  : <div style={{ height:"100%", width:`${pct}%`, background:C.acc, transition:"width .18s ease", boxShadow:`0 0 8px ${C.acc}` }} />}
+              </div>
+              <div style={{ position:"absolute", top:12, left:"50%", transform:"translateX(-50%)", zIndex:60, background:C.card, border:`0.5px solid ${C.bdr}`, borderRadius:999, padding:"4px 12px", fontSize:11.5, fontWeight:500, boxShadow:"0 2px 10px rgba(0,0,0,.25)", display:"flex", alignItems:"center", gap:8, pointerEvents:"none", maxWidth:"80%", whiteSpace:"nowrap" }}>
+                {indet && <span style={{ width:11, height:11, flex:"none", border:`2px solid ${C.bdr}`, borderTop:`2px solid ${C.acc}`, borderRadius:"50%", animation:"spin .8s linear infinite" }} />}
+                <span style={{ fontFamily:M, color:C.acc, fontWeight:700 }}>{indet ? `${importJob.secs} s` : `${pct}%`}</span>
+                <span style={{ color:C.mut, overflow:"hidden", textOverflow:"ellipsis" }}>{importJob ? importJob.label : "rendu des couches…"}</span>
+              </div>
+            </>);
+          })()}
 
           <Legend layers={layers} onOpenSymbology={openLayerSymbology} onReorder={reorderLayer} onToggle={toggleL} onRename={renameL} onRemove={removeL}
             onZoomExtent={zoomToLayer}
