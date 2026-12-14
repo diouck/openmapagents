@@ -10,6 +10,7 @@ import { Link } from "react-router-dom";
 import { useTheme, ThemeContext, useThemeContext } from "./theme";
 import { F, M, API, MAP_STYLES, MAPLIBRE_STYLES, DEFAULT_BASEMAP, MINIMAP_STYLE, LAYER_COLORS, EXPORT_FORMATS, PLANETS, PLANET_KEYS } from "./config";
 import { buildClassification } from "./utils/classification";
+import FeatureInspector from "./components/FeatureInspector";
 import { encodePermalink, decodePermalink, importFile, computeBounds, getPopupFields } from "./utils/helpers";
 import { executeSpatialOp } from "./utils/spatial";
 import { computeRoute, computeIsochrone } from "./utils/routing";
@@ -747,6 +748,8 @@ export default function App() {
     return def;
   });
   const [popup,  setPopup]  = useState(null);
+  // Inspection clic droit : {lng,lat,hits:[{layerId,layerName,feature}],i}
+  const [inspect, setInspect] = useState(null);
 
   // ── Recalage de la carte quand son conteneur change de taille (panneau thématique
   // qui se déplie/replie, redimensionnement…). react-map-gl ne recale pas toujours la
@@ -2332,6 +2335,65 @@ export default function App() {
     return ids;
   }, [layers]);
 
+  // ── Clic droit : sélection d'un objet + affichage de ses attributs ──
+  // On interroge toutes les couches vectorielles visibles sous le curseur
+  // (tolérance de 4 px pour les lignes et points). La géométrie d'origine est
+  // retrouvée dans le GeoJSON de la couche (celle des tuiles est découpée).
+  const handleContextMenu = useCallback(async (e) => {
+    e.preventDefault?.();
+    const { lng, lat } = e.lngLat;
+    const map = mapRef.current?.getMap?.();
+    let hits = [];
+    if (map) {
+      const vec = layers.filter(l => l.visible && !(l.isRaster && l.theme !== "vector"));
+      const sfx = ["fill","outline","road","circle","line","extrude","unclustered","mk","sym","icon"];
+      const ids = vec.flatMap(l => sfx.map(x => `${l.id}-${x}`)).filter(id => { try { return !!map.getLayer(id); } catch (_) { return false; } });
+      if (ids.length) {
+        const { x, y } = e.point;
+        let feats = [];
+        try { feats = map.queryRenderedFeatures([[x - 4, y - 4], [x + 4, y + 4]], { layers: ids }); } catch (_) {}
+        const seen = new Set();
+        for (const f of feats) {
+          const lid = f.layer?.id || "";
+          const l = vec.filter(v => lid.startsWith(v.id + "-")).sort((a, b) => b.id.length - a.id.length)[0];
+          if (!l) continue;
+          const props = f.properties || {};
+          const k = l.id + "|" + JSON.stringify(props) + "|" + f.geometry?.type;
+          if (seen.has(k)) continue; seen.add(k);
+          // Géométrie complète depuis la source GeoJSON quand c'est possible
+          let geometry = f.geometry, properties = props, srcIdx = null;
+          const src = l.geojson?.features;
+          if (Array.isArray(src)) {
+            const keys = Object.keys(props);
+            const same = (o) => keys.every(kk => { const v = o?.[kk]; return (v != null && typeof v === "object" ? JSON.stringify(v) : v) == props[kk]; });
+            const mi = keys.length ? src.findIndex(sf => sf?.geometry && same(sf.properties)) : -1;
+            if (mi >= 0) { srcIdx = mi; geometry = src[mi].geometry; properties = src[mi].properties || {}; }
+          }
+          hits.push({ layerId: l.id, layerName: l.name || l.id, srcIdx, feature: { type: "Feature", geometry, properties } });
+          if (hits.length >= 20) break;
+        }
+      }
+    }
+    if (hits.length) { setPopup(null); setInspect({ lng, lat, hits, i: 0 }); return; }
+    setInspect(null);
+    try{const res=await fetch(`https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json`,{headers:{"User-Agent":"OpenMapAgents/1.0"}});const d=await res.json();setPopup({lng,lat,properties:{adresse:d.display_name||"Inconnu",lat:lat.toFixed(5),lon:lng.toFixed(5)},layerName:"geocode"});}
+    catch{setPopup({lng,lat,properties:{lat:lat.toFixed(5),lon:lng.toFixed(5)},layerName:"coords"});}
+  }, [layers]);
+
+  const inspectGJ = useMemo(() => inspect ? { type: "FeatureCollection", features: [inspect.hits[inspect.i]?.feature].filter(Boolean) } : null, [inspect]);
+  // Enregistre les attributs modifiés dans le GeoJSON de la couche
+  const saveInspectProps = useCallback((newProps) => {
+    const h = inspect?.hits?.[inspect.i];
+    if (!h || h.srcIdx == null) return;
+    setLayers(prev => prev.map(l => {
+      if (l.id !== h.layerId || !l.geojson?.features) return l;
+      const features = l.geojson.features.slice();
+      features[h.srcIdx] = { ...features[h.srcIdx], properties: newProps };
+      return { ...l, geojson: { ...l.geojson, features } };
+    }));
+    setInspect(s => s && ({ ...s, hits: s.hits.map((x, k) => k === s.i ? { ...x, feature: { ...x.feature, properties: newProps } } : x) }));
+  }, [inspect]);
+
   // ── Box-select : sélection par rectangle (glisser sur la carte) ──
   // Compatible Mapbox & MapLibre : queryRenderedFeatures sur une bbox pixels.
   useEffect(() => {
@@ -3293,11 +3355,7 @@ export default function App() {
               // On empêche juste le zoom double-clic natif MapLibre
               e.preventDefault?.();
             }}
-            onContextMenu={async(e)=>{
-              e.preventDefault();const{lng,lat}=e.lngLat;
-              try{const res=await fetch(`https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json`,{headers:{"User-Agent":"OpenMapAgents/1.0"}});const d=await res.json();setPopup({lng,lat,properties:{adresse:d.display_name||"Inconnu",lat:lat.toFixed(5),lon:lng.toFixed(5)},layerName:"geocode"});}
-              catch{setPopup({lng,lat,properties:{lat:lat.toFixed(5),lon:lng.toFixed(5)},layerName:"coords"});}
-            }}>
+            onContextMenu={handleContextMenu}>
 
             {/* Geocoder flottant (recherche d'adresse) — désactivable via le panneau ⚙️ */}
             {ctrls.search && <GeocoderControl mapRef={mapRef} C={C} />}
@@ -3469,6 +3527,8 @@ export default function App() {
             {bufferLayer&&<Source id="buffer" type="geojson" data={bufferLayer}><Layer id="bfill" type="fill" filter={["==",["geometry-type"],"Polygon"]} paint={{"fill-color":C.pnk,"fill-opacity":.15}}/><Layer id="bline" type="line" filter={["==",["geometry-type"],"Polygon"]} paint={{"line-color":C.pnk,"line-width":2,"line-dasharray":[4,2]}}/><Layer id="bpt" type="circle" filter={["==",["geometry-type"],"Point"]} paint={{"circle-radius":6,"circle-color":C.pnk,"circle-stroke-width":2,"circle-stroke-color":"#fff"}}/></Source>}
             {drawGJ&&<Source id="draw" type="geojson" data={drawGJ}><Layer id="dpts" type="circle" filter={["==",["geometry-type"],"Point"]} paint={{"circle-radius":5,"circle-color":"#fff","circle-stroke-width":2,"circle-stroke-color":C.blu}}/><Layer id="dline" type="line" filter={["any",["==",["geometry-type"],"LineString"],["==",["geometry-type"],"Polygon"]]} paint={{"line-color":C.blu,"line-width":2}}/><Layer id="dfill" type="fill" filter={["==",["geometry-type"],"Polygon"]} paint={{"fill-color":C.blu,"fill-opacity":.1}}/></Source>}
             {selectionGJ&&<Source id="selection-hl" type="geojson" data={selectionGJ}><Layer id="sel-fill" type="fill" filter={["==",["geometry-type"],"Polygon"]} paint={{"fill-color":C.amb,"fill-opacity":.35}}/><Layer id="sel-line" type="line" filter={["any",["==",["geometry-type"],"Polygon"],["==",["geometry-type"],"LineString"]]} paint={{"line-color":C.amb,"line-width":3}}/><Layer id="sel-pt" type="circle" filter={["==",["geometry-type"],"Point"]} paint={{"circle-radius":7,"circle-color":C.amb,"circle-stroke-width":2,"circle-stroke-color":"#fff"}}/></Source>}
+            {inspectGJ&&<Source id="inspect-hl" type="geojson" data={inspectGJ}><Layer id="insp-fill" type="fill" filter={["in",["geometry-type"],["literal",["Polygon","MultiPolygon"]]]} paint={{"fill-color":"#00e5ff","fill-opacity":.25}}/><Layer id="insp-line" type="line" filter={["in",["geometry-type"],["literal",["Polygon","MultiPolygon","LineString","MultiLineString"]]]} layout={{"line-join":"round","line-cap":"round"}} paint={{"line-color":"#00e5ff","line-width":3.5}}/><Layer id="insp-pt" type="circle" filter={["in",["geometry-type"],["literal",["Point","MultiPoint"]]]} paint={{"circle-radius":8,"circle-color":"rgba(0,229,255,.35)","circle-stroke-width":3,"circle-stroke-color":"#00e5ff"}}/></Source>}
+            {inspect&&inspect.hits[inspect.i]&&(<Popup longitude={inspect.lng} latitude={inspect.lat} anchor="bottom" onClose={()=>setInspect(null)} closeButton closeOnClick={false} maxWidth="380px"><FeatureInspector key={inspect.hits[inspect.i].layerId+"|"+inspect.i+"|"+inspect.lng} hit={inspect.hits[inspect.i]} index={inspect.i} total={inspect.hits.length} onNav={(d)=>setInspect(s=>s&&({...s,i:(s.i+d+s.hits.length)%s.hits.length}))} onZoom={()=>{const b=computeBounds([inspect.hits[inspect.i].feature]);if(b)mapRef.current?.fitBounds(b,{padding:80,maxZoom:18,duration:800});}} onSave={saveInspectProps}/></Popup>)}
             {polyGJ&&<Source id="sel-poly" type="geojson" data={polyGJ}><Layer id="selp-fill" type="fill" filter={["==",["geometry-type"],"Polygon"]} paint={{"fill-color":C.acc,"fill-opacity":.12}}/><Layer id="selp-line" type="line" filter={["any",["==",["geometry-type"],"Polygon"],["==",["geometry-type"],"LineString"]]} paint={{"line-color":C.acc,"line-width":2,"line-dasharray":[3,2]}}/><Layer id="selp-pt" type="circle" filter={["==",["geometry-type"],"Point"]} paint={{"circle-radius":4,"circle-color":"#fff","circle-stroke-width":2,"circle-stroke-color":C.acc}}/></Source>}
 
             {/* Route / iso layers */}
