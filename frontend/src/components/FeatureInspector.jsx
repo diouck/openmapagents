@@ -64,7 +64,8 @@ export default function FeatureInspector({ hit, index, total, onNav, onZoom, onS
   };
 
   return (
-    <div style={{ fontFamily: "inherit", minWidth: 240, maxWidth: 360 }}>
+    <div style={{ fontFamily: "inherit", minWidth: 240, maxWidth: 360, maxHeight: "min(60vh, 460px)", overflowY: "auto", overscrollBehavior: "contain", paddingRight: 2 }}
+      onWheel={e => e.stopPropagation()}>
       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6, paddingRight: 14 }}>
         <span style={{ fontSize: 12, fontWeight: 700, color: "#222", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={hit.layerName}>{hit.layerName}</span>
         {total > 1 && !editing && <>
@@ -79,7 +80,7 @@ export default function FeatureInspector({ hit, index, total, onNav, onZoom, onS
         {saved && <span style={{ color: "#1a8a3a", marginLeft: 6 }}>✓ enregistré</span>}
       </div>
 
-      <div style={{ maxHeight: 280, overflowY: "auto", border: "1px solid #eee", borderRadius: 4 }}>
+      <div style={{ maxHeight: 260, overflowY: "auto", overscrollBehavior: "contain", border: "1px solid #eee", borderRadius: 4 }}>
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11 }}><tbody>
           {!editing && (entries.length ? entries.map(([k, v], i) => (
             <tr key={k} style={{ background: i % 2 ? "#fafafa" : "#fff" }}>
